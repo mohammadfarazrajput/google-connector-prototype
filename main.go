@@ -13,11 +13,12 @@ import (
 
 // config holds everything read from .env. Loaded once at startup.
 type config struct {
-	ClientID       string
-	ClientSecret   string
-	RedirectURI    string
-	DeveloperToken string
-	TestCustomerID string
+	ClientID        string
+	ClientSecret    string
+	RedirectURI     string
+	DeveloperToken  string
+	TestCustomerID  string
+	LoginCustomerID string
 }
 
 var cfg config
@@ -74,11 +75,12 @@ func loadEnv(path string) error {
 	}
 
 	cfg = config{
-		ClientID:       values["GOOGLE_CLIENT_ID"],
-		ClientSecret:   values["GOOGLE_CLIENT_SECRET"],
-		RedirectURI:    values["GOOGLE_REDIRECT_URI"],
-		DeveloperToken: values["GOOGLE_DEVELOPER_TOKEN"],
-		TestCustomerID: values["GOOGLE_TEST_CUSTOMER_ID"],
+		ClientID:        values["GOOGLE_CLIENT_ID"],
+		ClientSecret:    values["GOOGLE_CLIENT_SECRET"],
+		RedirectURI:     values["GOOGLE_REDIRECT_URI"],
+		DeveloperToken:  values["GOOGLE_DEVELOPER_TOKEN"],
+		TestCustomerID:  strings.ReplaceAll(values["GOOGLE_TEST_CUSTOMER_ID"], "-", ""),
+		LoginCustomerID: strings.ReplaceAll(values["GOOGLE_LOGIN_CUSTOMER_ID"], "-", ""),
 	}
 
 	missing := []string{}
@@ -93,6 +95,9 @@ func loadEnv(path string) error {
 	}
 	if cfg.DeveloperToken == "" {
 		missing = append(missing, "GOOGLE_DEVELOPER_TOKEN")
+	}
+	if cfg.LoginCustomerID == "" {
+		missing = append(missing, "GOOGLE_LOGIN_CUSTOMER_ID")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required values in .env: %s", strings.Join(missing, ", "))
@@ -142,7 +147,9 @@ func renderResult(w http.ResponseWriter, title, body string) {
 }
 
 // handleCallback verifies state, exchanges the code for tokens, then makes
-// the one required test API call (listAccessibleCustomers).
+// two API calls: listAccessibleCustomers (proves the manager-level access
+// works) and a customer-scoped search against the test client (proves
+// read access to the actual test account via login-customer-id).
 func handleCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 
@@ -191,19 +198,43 @@ func handleCallback(w http.ResponseWriter, r *http.Request) {
 			"or make sure /login sends access_type=offline and prompt=consent.")
 	}
 
+	// Step 1: listAccessibleCustomers. This only ever returns accounts you
+	// have DIRECT access to (your manager account) — it will NOT include a
+	// test client reached only through that manager. That's expected, not
+	// an error. See the README for why.
 	customers, err := listAccessibleCustomers(tok.AccessToken)
 	if err != nil {
-		renderResult(w, "Token exchange OK, but API call failed",
+		renderResult(w, "Token exchange OK, but listAccessibleCustomers failed",
 			fmt.Sprintf("Access Token: %s\nRefresh Token: %s\n\nAPI call error:\n%s",
 				tok.AccessToken, tok.RefreshToken, err.Error()))
 		return
 	}
 
-	fmt.Println("Accessible customers:", customers.ResourceNames)
+	fmt.Println("Directly accessible customers:", customers.ResourceNames)
+
+	// Step 2: the call that actually proves we can read data from the test
+	// client account itself, using login-customer-id to authorize through
+	// the manager that owns it.
+	testCustomerLine := ""
+	searchResult, err := searchTestCustomer(tok.AccessToken)
+	if err != nil {
+		fmt.Println("Test client search failed:", err)
+		testCustomerLine = fmt.Sprintf("Test client lookup (customer %s via login-customer-id %s) FAILED:\n%s",
+			cfg.TestCustomerID, cfg.LoginCustomerID, err.Error())
+	} else if len(searchResult.Results) > 0 {
+		c := searchResult.Results[0].Customer
+		fmt.Println("Test client found:", c.ID, c.DescriptiveName)
+		testCustomerLine = fmt.Sprintf("Test client found: id=%s, name=%q", c.ID, c.DescriptiveName)
+	} else {
+		testCustomerLine = "Test client search returned no rows."
+	}
 
 	body := fmt.Sprintf(
-		"Access Token: %s\n\nRefresh Token: %s\n\nExpires In: %d seconds\n\nAccessible Customer Resource Names:\n%s",
-		tok.AccessToken, tok.RefreshToken, tok.ExpiresIn, strings.Join(customers.ResourceNames, "\n"))
+		"Access Token: %s\n\nRefresh Token: %s\n\nExpires In: %d seconds\n\n"+
+			"Directly Accessible Customer Resource Names (your manager account, not the test client):\n%s\n\n"+
+			"Test Client Lookup (via login-customer-id, proves test-account read access):\n%s",
+		tok.AccessToken, tok.RefreshToken, tok.ExpiresIn,
+		strings.Join(customers.ResourceNames, "\n"), testCustomerLine)
 
 	renderResult(w, "Connected to Google Ads", body)
 }

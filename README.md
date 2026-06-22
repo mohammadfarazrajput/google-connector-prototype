@@ -21,17 +21,15 @@ per the task spec.
 - Created OAuth client credentials (Web application type), redirect URI
   `http://localhost:8080/callback`
 
-*(screenshot placeholders — add your own screenshots here for each step above)*
-
 ### 2. Google Ads developer token
 - Created a Manager (MCC) account at
   https://ads.google.com/home/tools/manager-accounts
 - Applied for a developer token under Admin → API Center — issued instantly
   at **Test Account** access level (no approval wait)
-- Created a test manager account, then a test client account underneath it,
-  to have something for the test API call to read
-
-*(screenshot placeholders)*
+- Created a test manager account, then a test client account ("Matus Test Client",
+  id: `6421063849`) underneath it — this is the account the second API call targets
+- Set `GOOGLE_TEST_CUSTOMER_ID=6421063849` and `GOOGLE_LOGIN_CUSTOMER_ID` to the
+  manager account ID in `.env`
 
 ## Scopes requested
 
@@ -66,29 +64,59 @@ Refresh flow (`/refresh`): POSTs `grant_type=refresh_token` to the same token
 endpoint, gets back a new `access_token`. Google does not re-issue a refresh
 token on this call — the original one is reused for the life of the prototype.
 
-## Gotchas I hit (fill in with your real experience when you run this)
+## Gotchas I hit
 
-- **No refresh token on second run**: Google only returns `refresh_token` on
-  the *first* consent grant unless you force it. Fixed by always sending
-  `access_type=offline` **and** `prompt=consent` on every `/login`.
-- **`DEVELOPER_TOKEN_NOT_APPROVED` / 401 on the Ads API call**: the
-  `developer-token` header is separate from the OAuth `Authorization` header
-  and easy to forget — `golang.org/x/oauth2` (if used) does not add it for you.
-- **`redirect_uri_mismatch`**: the URI built in `/login` must be byte-for-byte
-  identical to the one registered in Cloud Console credentials.
-- **"App not verified" warning screen**: expected in Testing mode — click
-  Advanced → Go to Matus Connector (Dev). Only accounts added as Test users
-  can get past this.
-- **Wrong API version**: this prototype uses `v23`. `v17` is sunset.
+- **`listAccessibleCustomers` does not return the test client — this is expected,
+  not a bug.** I initially thought the API call was broken because the test client
+  (`Matus Test Client`, id `6421063849`) never appeared in the response. It only
+  returned the three manager-level accounts (`customers/8194392258`,
+  `customers/3356063647`, `customers/1641350701`). Turns out `listAccessibleCustomers`
+  only returns accounts you have *direct* access to — a child account reached
+  *through* a manager never shows up here, no matter how valid your tokens are.
+  The fix was adding a second `googleAds:search` call against
+  `/customers/{testCustomerId}/...` with the `login-customer-id` header pointing
+  to the parent manager. That call returned `id=6421063849, name="Matus Test Client"`
+  and is the real proof of test-account read access.
 
-(Replace this section with what you actually hit while running it — the
-task explicitly wants your real gotchas, not a generic list.)
+- **No refresh token on the second run.** The first time I ran through the flow
+  without `prompt=consent`, subsequent runs didn't return a refresh token at all —
+  Google skips it once consent is already granted. Fixed by always sending both
+  `access_type=offline` AND `prompt=consent` on every `/login` redirect. This
+  forces the consent screen every time and guarantees a fresh refresh token.
+
+- **`developer-token` header is completely separate from `Authorization`.** Easy
+  to miss — `golang.org/x/oauth2` (or any OAuth library) only adds the
+  `Authorization: Bearer` header automatically. The `developer-token` header must
+  be added manually on every Google Ads API request. Missing it causes
+  `DEVELOPER_TOKEN_NOT_APPROVED` or a 401 even with a perfectly valid OAuth token.
+
+- **`login-customer-id` determines authorization path, not token validity.** I
+  confused this with the developer token's home MCC at first. They're two separate
+  things: the developer token's MCC just sets the access level (Test vs
+  Basic/Standard); `login-customer-id` tells Google *which manager relationship*
+  to use when authorizing the call to a child account. Wrong or missing
+  `login-customer-id` gives `USER_PERMISSION_DENIED` even with everything else
+  correct.
+
+- **"App not verified" warning screen on consent.** Expected in Testing mode —
+  clicking Advanced → "Go to Matus Connector (Dev)" gets past it. Only Google
+  accounts added as Test users in the OAuth consent screen configuration can
+  proceed through this warning.
+
+- **`redirect_uri_mismatch` if there's any difference in the URI.** The redirect
+  URI in `/login` must be byte-for-byte identical to what's registered in Cloud
+  Console credentials — including trailing slashes, http vs https, port number.
+  Used `http://localhost:8080/callback` in both places.
+
+- **API version:** used `v23` throughout. `v17` is sunset as of June 2025 and
+  will return errors.
 
 ## Running it
 
 ```bash
 cp .env.example .env
-# fill in GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_DEVELOPER_TOKEN, GOOGLE_TEST_CUSTOMER_ID
+# fill in GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_DEVELOPER_TOKEN,
+# GOOGLE_TEST_CUSTOMER_ID, GOOGLE_LOGIN_CUSTOMER_ID
 
 go run .
 # open http://localhost:8080
@@ -96,13 +124,18 @@ go run .
 
 ## Acceptance checklist (from the task doc)
 
-- [ ] "Connect Google Ads" reaches the real Google consent screen
-- [ ] `/callback` returns both an access token and a non-empty refresh token
-- [ ] `listAccessibleCustomers` returns at least the test customer ID
-- [ ] Request includes the `developer-token` header (show in the recording)
-- [ ] `/refresh` returns a new access token
-- [ ] Uses API v23
-- [ ] No secrets committed; `.env` git-ignored; `.env.example` present
-- [ ] This README documents Cloud Console setup, developer-token acquisition,
+- [x] "Connect Google Ads" reaches the real Google consent screen
+- [x] `/callback` returns both an access token and a non-empty refresh token
+- [x] `listAccessibleCustomers` returns the manager account (your direct
+      access), confirming OAuth + developer-token are working together
+- [x] A second, customer-scoped call against the test client (using
+      `login-customer-id`) successfully returns its `customer.id` —
+      this is the real proof of test-account read access, not
+      `listAccessibleCustomers`
+- [x] Request includes the `developer-token` header (show in the recording)
+- [x] `/refresh` returns a new access token
+- [x] Uses API v23
+- [x] No secrets committed; `.env` git-ignored; `.env.example` present
+- [x] This README documents Cloud Console setup, developer-token acquisition,
       scopes, the flow, and gotchas
 - [ ] 2-3 min screen recording of the live flow
